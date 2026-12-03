@@ -1,7 +1,7 @@
 import { readFileSync } from 'node:fs';
-import { describe, expect, it } from 'vitest';
+import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest';
 import { parse, stringify } from 'yaml';
-import { modelConfig, expConfig, resources, validateLocal, type Snapshot } from './local';
+import { localApi, modelConfig, expConfig, resources, validateLocal, type Snapshot } from './local';
 import { safeFolder } from './bundle';
 const s: Snapshot = JSON.parse(readFileSync('public/catalog.json', 'utf8'));
 const parity = JSON.parse(readFileSync('src/runtime/parity.json', 'utf8'));
@@ -71,4 +71,54 @@ it('preserves opt-in BF16 in portable experiment config', () => {
   expect(expConfig(g).policy).not.toHaveProperty('fast');
   g.train.fast = true;
   expect(expConfig(g).policy.fast).toBe(true);
+});
+
+
+describe('static dataset input previews', () => {
+  beforeAll(() => vi.stubGlobal('fetch', vi.fn(async () => ({ ok: true, json: async () => s }))));
+  afterAll(() => vi.unstubAllGlobals());
+  const graph = () => structuredClone(s.templates.find(t => t.graph?.nodes.some(n => n.component === 'item.cnn'))!.graph!);
+
+  it('offers unused columns and preserves an added column and truncation in compiled resources', async () => {
+    const g = graph();
+    const dataset = g.nodes.find(n => n.component.startsWith('dataset.'))!;
+    const preview = await localApi.datasetInputs(g);
+    const extra = preview.columns.find(column => !preview.defaults.some(row => row.column === column));
+    expect(extra).toBeDefined();
+    dataset.params.item_inputs = [...preview.defaults, { column: extra!, truncate: 17 }];
+    expect(resources(g, s).data.item.inputs).toContainEqual({ [extra!]: 17 });
+    // Custom selections must not change the defaults or shrink the choices.
+    expect(await localApi.datasetInputs(g)).toEqual(preview);
+    preview.columns.length = 0;
+    expect((await localApi.datasetInputs(g)).columns.length).toBeGreaterThan(0);
+  });
+
+  it('exports source columns independently of aliased defaults for every preset', () => {
+    for (const preset of Object.values(s.resources)) {
+      for (const preview of Object.values(preset.dataset_inputs)) {
+        expect(new Set(preview.columns).size).toBe(preview.columns.length);
+        for (const row of preview.defaults) {
+          expect(preview.columns).toContain(row.column.split(/--?>/, 1)[0].trim());
+        }
+      }
+    }
+  });
+
+  it('uses backend column filters for each checkpoint and external HF mode', async () => {
+    for (const spec of s.catalog.components.filter(c => c.role === 'item_encoder')) {
+      const checkpoint = (spec.meta_value || '').toLowerCase().replace(/iisan$/, '');
+      if (!(checkpoint in s.lm_models) && spec.id !== 'item.externalhf') continue;
+      const g = graph();
+      g.nodes.find(n => n.component.startsWith('item.'))!.component = spec.id;
+      const preview = await localApi.datasetInputs(g);
+      const vocab = spec.id === 'item.externalhf' ? 'external_hf' : s.lm_models[checkpoint][0];
+      expect(preview.columns.length, spec.id).toBeGreaterThan(0);
+      expect(preview.columns.every(column => column.endsWith(`@${vocab}`)), spec.id).toBe(true);
+    }
+    const g = graph();
+    g.nodes.find(n => n.component.startsWith('dataset.'))!.params.token_source = 'external_hf';
+    const preview = await localApi.datasetInputs(g);
+    expect(preview.columns.some(column => column.endsWith('@external_hf'))).toBe(true);
+    expect(preview.columns.every(column => !column.includes('@') || column.endsWith('@external_hf'))).toBe(true);
+  });
 });

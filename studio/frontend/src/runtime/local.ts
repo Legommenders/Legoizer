@@ -7,9 +7,10 @@ import type { CompileResult, ValidationIssue, ValidationReport } from '@/types/a
 import { rt } from './messages';
 
 type Dict = Record<string, any>;
+type DatasetPreview = { defaults: { column: string; truncate: number | null }[]; columns: string[] };
 export interface Snapshot {
   schema_version: number; revision: string; catalog: ComponentCatalog; templates: TemplateSummary[];
-  resources: Record<string, { data: Dict; embed: Dict }>; references: Record<string, string>;
+  resources: Record<string, { data: Dict; embed: Dict; dataset_inputs: Record<string, DatasetPreview> }>; references: Record<string, string>;
   archetypes: { key: string; name: string; type: string; components: string[]; reference: string }[];
   lm_models: Record<string, [string, number]>;
 }
@@ -156,7 +157,9 @@ export function resources(g: GraphJson, s: Snapshot) {
   if ((externalItem || externalDataset) && !data.item.inputs.some((e: any) => JSON.stringify(e).includes('@external_hf'))) data.item.inputs.push({ 'title@external_hf': 30 });
   if (externalItem || externalDataset || s.lm_models[checkpoint]) Object.assign(embed, { name: null, embeddings: [], transformation: 'auto', transformation_dropout: 0 });
   const externalConfig = externalDataset ? Object.fromEntries(['model_id', 'revision', 'tokenizer_id', 'tokenizer_revision', 'freeze_token_embeddings'].map(k => [k, val(`external_${k}`)])) : null;
-  return { data, embed, dataPath, plan: { data: clone(data), embed: clone(embed), lang, data_config: dataPath, checkpoint: s.lm_models[checkpoint] ? checkpoint : null, external_hf: externalItem, dataset_external_hf: externalConfig } };
+  const previewMode = externalItem ? 'external_item' : externalDataset ? 'external_dataset' : s.lm_models[checkpoint] ? checkpoint : 'default';
+  const datasetPreview = preset.dataset_inputs?.[previewMode];
+  return { data, embed, dataPath, datasetPreview, plan: { data: clone(data), embed: clone(embed), lang, data_config: dataPath, checkpoint: s.lm_models[checkpoint] ? checkpoint : null, external_hf: externalItem, dataset_external_hf: externalConfig } };
 }
 export async function compileLocal(g: GraphJson): Promise<CompileResult> {
   const s = await snapshot(), report = validateLocal(g, s);
@@ -205,8 +208,8 @@ export const localApi = {
   },
   datasetInputs: async (g: { nodes: GraphNode[] }) => {
     const r = resources({ ...emptyGraph(), nodes: g.nodes }, await snapshot());
-    const defaults = r.data.item.inputs.map((e: any) => typeof e === 'string' ? { column: e, truncate: null } : { column: Object.keys(e)[0], truncate: Object.values(e)[0] });
-    return { defaults, columns: defaults.map((e: any) => e.column) };
+    if (!r.datasetPreview) throw new Error(rt('unavailable'));
+    return clone(r.datasetPreview);
   },
   saveGraph: async (g: GraphJson) => { localStorage.setItem(`studio-local:${g.graph_id}`, JSON.stringify(g)); return { saved: true, graph_id: g.graph_id }; },
   savedGraphs: async () => ({ graphs: Object.keys(localStorage).filter(k => k.startsWith('studio-local:')).flatMap(k => { try { const g = JSON.parse(localStorage.getItem(k)!); return [{ graph_id: g.graph_id, name: g.name, task: g.task, nodes: g.nodes.length, saved_at: 0 }]; } catch { return []; } }) }),
