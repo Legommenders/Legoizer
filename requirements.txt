@@ -1,0 +1,2 @@
+-r ../Legommenders/requirements.txt
+-r studio/backend/requirements.txt
